@@ -1,97 +1,97 @@
 ---
 name: nl-to-sql-agent
-description: Read-only analytics over local DuckDB and SQLite databases with schema inspection, ambiguity checks, sqlglot AST guardrails, and engine-level lockdown. Use when querying a database safely without modifying data or exposing local files.
+description: Use when answering analytical questions, counting rows, joining tables, or exploring local DuckDB (.duckdb) or SQLite (.sqlite, .sqlite3, .db) databases where writes, DDL, or local file reads must be blocked.
 ---
 
 # NL-to-SQL Agent
 
-Safe, read-only SQL querying over local **DuckDB** (`.duckdb`) and **SQLite** (`.sqlite`, `.sqlite3`, `.db`) databases.
+Read-only SQL querying over local **DuckDB** (`.duckdb`) and **SQLite** (`.sqlite`, `.sqlite3`, `.db`) databases with AST guardrails and engine-level lockdown.
 
-> Free/experimental portfolio project — always use read-only databases.  
+> Free/experimental MIT-licensed portfolio project — always point it at read-only databases.  
 > Source: https://github.com/narendrapatel6321/nl-to-sql-agent
 
-## Default Workflow (Zero-LLM — No Extra API Key Needed)
+## Setup
 
-When you (the host agent) are connected to a local database, run the deterministic `nl2sql` CLI directly instead of calling a nested LLM.
-
-### 1. Inspect the Schema First
+Requires Python 3.11+. Check `command -v nl2sql` first; if missing, install the lean core CLI from this skill folder (no Streamlit or MCP extras required):
 
 ```bash
-nl2sql inspect-schema --db path/to/database.sqlite --samples
+uv pip install -e .        # core CLI only
+# or: pip install -e .
+# optional extras: uv pip install -e ".[mcp]"  |  uv pip install -e ".[gui]"
 ```
 
-Add `--semantic path/to/semantic_layer.yaml` if the user provides business definitions, or `--format text` for compact DDL-style output.
+## Quick Reference
 
-Check:
-- Exact table and column names (preserve casing if quoted).
-- Primary keys and foreign keys (avoid joining one-to-many tables before aggregating).
-- Sample text literals (`'delivered'`, `'credit_card'`, `'sao paulo'`).
+| Task | Command | LLM Key? |
+|---|---|---|
+| Inspect tables, PK/FK, and sample literals | `nl2sql inspect-schema --db <path> --samples` | No |
+| Run validated read-only SQL (stdin) | `nl2sql run-sql --db <path> --sql -` | No |
+| Standalone 5-node LangGraph query | `nl2sql ask --db <path> --question "<q>"` | Yes |
+| MCP stdio server (`--extra mcp`) | `python src/mcp_server.py --db <path>` | Yes |
+| Streamlit demo UI (`--extra gui`) | `streamlit run src/app.py` | Optional |
 
-### 2. Check for Ambiguity Before Querying
+## Default Workflow (Zero-LLM)
 
-If the question is not settled by the user or semantic definitions, ask **one** concise clarifying question before running SQL when two reasonable readings would change the answer:
-- **Metric / column collision:** e.g. item price vs. payment value, row count vs. distinct entities.
-- **Vague ranking / threshold:** "best", "top", "worst", "popular", "high-value" without a metric or minimum sample size.
-- **Inclusion / status scope:** whether canceled, refunded, pending, or uncategorized rows belong.
-- **Time window / date column:** "recent", "latest", or multiple timestamp columns.
+Use the deterministic `nl2sql` CLI directly whenever you (the host agent) write the SQL. No nested `LLM_API_KEY` is needed.
 
-### 3. Draft & Execute Read-Only SQL via Stdin
+1. **Inspect the schema before writing SQL:**
+   ```bash
+   nl2sql inspect-schema --db path/to/database.sqlite --samples
+   ```
+   Add `--semantic path/to/semantic_layer.yaml` if business definitions exist, or `--format text` for compact DDL-style output.
 
-Always pass SQL over stdin (`--sql -`) to avoid shell-quoting bugs on multi-line queries:
+2. **Check for ambiguity before querying** (using the schema from step 1 to ground the choices):
+   Ask **one** concise clarifying question covering the missing decision(s) instead of guessing when two reasonable readings would change the answer:
+   - **Metric / column collision:** item price vs. payment value, row count vs. distinct entities.
+   - **Vague ranking / threshold:** "best", "top", "worst", "popular", "high-value" without a metric or minimum sample size.
+   - **Status / inclusion scope:** whether canceled, refunded, pending, or null rows belong.
+   - **Time window / date column:** "recent", "latest", or multiple timestamp columns.
 
-```bash
-nl2sql run-sql --db path/to/database.sqlite --sql - <<'SQL'
-SELECT count(*) AS n
-FROM orders
-WHERE order_status = 'delivered'
-SQL
-```
+3. **Execute read-only SQL via stdin (`--sql -`):**
+   ```bash
+   nl2sql run-sql --db path/to/database.sqlite --sql - <<'SQL'
+   SELECT count(*) AS n
+   FROM orders
+   WHERE order_status = 'delivered'
+   SQL
+   ```
+   Optional flags: `--dialect duckdb|sqlite` (only needed for non-standard file extensions; `.duckdb` and `.sqlite`/`.sqlite3`/`.db` are auto-detected), `--max-rows N` (default `500`), `--timeout S` (default `15`).
 
-Optional flags: `--dialect duckdb|sqlite`, `--max-rows N` (default `500`), `--timeout S` (default `15`).
+4. **Handle the unified JSON payload** (exit code `0` for `ok` / `clarification_required`, `1` for `failed` / `error`):
+   Every JSON command returns these base keys (`inspect-schema` adds `tables`, `schema_text`, and `semantic_layer`, or prints plain DDL with `--format text`):
+   ```json
+   {
+     "status": "ok",
+     "dialect": "sqlite",
+     "sql": "SELECT ...",
+     "columns": ["n"],
+     "rows": [[42]],
+     "row_count": 1,
+     "truncated": false,
+     "error": null,
+     "error_type": null
+   }
+   ```
+   - `status == "ok"`: Report exact values; mention if `truncated` is `true` (capped with `fetchmany`, SQL is never rewritten with `LIMIT`).
+   - `status == "clarification_required"` (`ask`/MCP mode): Relay `clarification.choices` to the user without guessing.
+   - `status == "failed"` with `error_type == "GuardrailError"`:
+     - **Policy violation** (`error` contains `Forbidden`, `Only SELECT`, `not allowed`, `Exactly one statement`, or `policy blocked`) → stop and explain. Never bypass or retry with workarounds.
+     - **Syntax error** (`error` contains `SQL did not parse` or `SQL is empty`) → fix the SQL and re-run.
+   - `status == "error"`: Report `error_type` (e.g., `FileNotFoundError`, `TimeoutError`, `OperationalError`) and `error`.
 
-The CLI validates every query through a `sqlglot` AST allowlist + native engine parser agreement, then executes on a locked-down read-only connection (`read_only=True` + external access disabled on DuckDB; `?mode=ro` + `PRAGMA query_only = ON` + `set_authorizer()` on SQLite).
+## Common Mistakes
 
-### 4. Parse the Unified JSON Contract
-
-Every command returns JSON with consistent keys:
-
-```json
-{
-  "status": "ok",
-  "dialect": "sqlite",
-  "sql": "SELECT ...",
-  "columns": ["n"],
-  "rows": [[42]],
-  "row_count": 1,
-  "truncated": false,
-  "error": null,
-  "error_type": null
-}
-```
-
-- `status == "ok"`: Report the exact values returned; note if `truncated` is `true` (capped with `fetchmany`, not rewritten with `LIMIT`).
-- `status == "failed"` with `error_type == "GuardrailError"`:
-  - **Policy violations** (non-`SELECT`, forbidden function, disallowed table) must **never** be bypassed or retried as attacks.
-  - **Syntax errors** may be corrected and re-run.
-- **Empty result?** Re-check literal casing/spelling against `--samples` or a targeted `SELECT DISTINCT ... LIMIT 20` query before concluding zero matches.
-- `status == "error"`: Check `error_type` (e.g., `FileNotFoundError`, `TimeoutError`, `OperationalError`) and report clearly.
+| Mistake | Fix |
+|---|---|
+| Passing multi-line SQL inline as `--sql "..."` | Pipe via `--sql -` heredoc to avoid shell-quoting bugs. |
+| Joining one-to-many tables before aggregating | Aggregate each child table per parent key in a CTE first. |
+| Treating `0` rows or `[[0]]` / `[[null]]` as no match | Check casing/accents via `--samples` or `SELECT DISTINCT col FROM tbl LIMIT 20` (e.g., `'delivered'` vs. `'Delivered'`). |
+| Retrying a blocked `DROP` / `ATTACH` / `read_text` query | Policy errors are non-repairable; never try alternate SQL or direct file access. |
+| Leaving `LLM_TEMPERATURE=0` on reasoning models | Leave `LLM_TEMPERATURE=` blank in `.env` (standalone `ask`/MCP mode only). |
 
 ## Optional Standalone Modes (Requires `LLM_API_KEY`)
 
-If a user wants the built-in 5-node LangGraph pipeline (`interpret -> confirm -> generate -> guard -> execute`):
+Configure credentials via `.env` (copy `.env.example`): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, and optional `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`.
 
-- **CLI (`ask`):**
-  ```bash
-  nl2sql ask --db path/to/db.sqlite --question "How many delivered orders?" [--semantic sem.yaml] [--evidence "hint"] [--no-gate] [--no-repair]
-  ```
-- **MCP stdio server** (install with `--extra mcp`):
-  ```bash
-  python src/mcp_server.py --db path/to/db.sqlite [--semantic sem.yaml] [--dialect sqlite]
-  ```
-  Exposes `inspect_database_schema` and `query_sql_agent` (always non-blocking; returns `status: "clarification_required"` for ambiguous prompts).
-- **Streamlit demo UI** (install with `--extra gui`):
-  ```bash
-  streamlit run src/app.py
-  ```
-
-Configure credentials via `.env` (see `.env.example`): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, and optional `LLM_TEMPERATURE` (leave blank for reasoning models that reject `temperature=0`), `LLM_MAX_TOKENS`.
+- **CLI (`ask`):** `nl2sql ask --db <path> --question "<q>" [--semantic sem.yaml] [--evidence "hint"] [--no-gate] [--no-repair]`
+- **MCP stdio server:** Exposes `inspect_database_schema` and `query_sql_agent` (non-blocking; returns `status: "clarification_required"` for ambiguous questions).
