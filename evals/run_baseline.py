@@ -10,51 +10,72 @@ import argparse
 import hashlib
 import json
 import statistics
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 from evals.scorer import results_match, wilson
 from src.config import ROOT, LLMClient, OpenAICompatibleClient
-from src.db import connect_readonly, run_query
-from src.prompts import extract_sql, schema_text, system_prompt
+from src.db import detect_dialect, execute_readonly, format_schema, inspect_schema
+from src.prompts import extract_sql, system_prompt
 
 QUESTIONS = ROOT / "evals" / "questions.json"
 RESULTS = ROOT / "evals" / "results"
+EVAL_MAX_ROWS = 100_000
 
 
-def execute(sql: str, db_path: Path | None = None):
-    """Fresh connection per query, so nothing carries over between questions."""
-    con = connect_readonly(db_path)
-    try:
-        return run_query(con, sql)
-    finally:
-        con.close()
+def execute(
+    sql: str,
+    db_path: Path | None = None,
+    dialect: str | None = None,
+    max_rows: int = EVAL_MAX_ROWS,
+):
+    """Fresh read-only connection per query, with a high eval row cap so gold
+    queries exceeding the agent's 500-row display limit are scored accurately."""
+    return execute_readonly(sql, db_path=db_path, max_rows=max_rows, dialect=dialect)
 
-def evaluate(item: dict, system: str, llm: LLMClient, db_path: Path | None = None) -> dict:
+
+def evaluate(
+    item: dict,
+    system: str,
+    llm: LLMClient,
+    db_path: Path | None = None,
+    dialect: str | None = None,
+) -> dict:
     out = {"id": item["id"], "bucket": item["bucket"], "correct": False, "any_reading": False}
     try:
         reply = llm.complete(system, item["question"])
     except Exception as e:  # provider failure: not a model error
         return out | {"status": "api_error", "error": str(e)[:300]}
-    out |= {"sql": extract_sql(reply.text), "model": reply.model, "latency_s": reply.latency_s,
-            "prompt_tokens": reply.prompt_tokens, "completion_tokens": reply.completion_tokens}
+    out |= {
+        "sql": extract_sql(reply.text),
+        "model": reply.model,
+        "latency_s": reply.latency_s,
+        "prompt_tokens": reply.prompt_tokens,
+        "completion_tokens": reply.completion_tokens,
+    }
     try:
-        cols, rows, truncated = execute(out["sql"], db_path)
+        cols, rows, truncated = execute(out["sql"], db_path, dialect=dialect)
     except Exception as e:
         return out | {"status": "exec_error", "error": str(e)[:300]}
 
     def matches(gold_sql: str) -> bool:
-        g_cols, g_rows, _ = execute(gold_sql, db_path)
+        g_cols, g_rows, _ = execute(gold_sql, db_path, dialect=dialect)
         return not truncated and results_match(g_rows, rows, len(g_cols), len(cols), item["ordered"])
 
-    out["correct"] = matches(item["gold_sql"])
-    out["any_reading"] = out["correct"] or any(matches(r["sql"]) for r in item["alternate_readings"])
+    try:
+        out["correct"] = matches(item["gold_sql"])
+        out["any_reading"] = out["correct"] or any(
+            matches(r["sql"]) for r in item["alternate_readings"]
+        )
+    except Exception as e:
+        return out | {"status": "gold_error", "error": str(e)[:300]}
     return out | {"status": "executed"}
 
 
 def summarise(results: list[dict]) -> dict:
-    scored = [r for r in results if r["status"] != "api_error"]
+    scored = [r for r in results if r["status"] not in ("api_error", "gold_error")]
     n = len(scored)
     k = sum(r["correct"] for r in scored)
     lat = sorted(r["latency_s"] for r in scored)
@@ -65,7 +86,8 @@ def summarise(results: list[dict]) -> dict:
     tokens = [(r["prompt_tokens"] or 0) + (r["completion_tokens"] or 0) for r in scored]
     return {
         "n": n,
-        "api_errors": len(results) - n,
+        "api_errors": sum(r["status"] == "api_error" for r in results),
+        "gold_errors": sum(r["status"] == "gold_error" for r in results),
         "accuracy": k / n if n else None,
         "wilson_95": wilson(k, n),
         "exec_error_rate": sum(r["status"] == "exec_error" for r in scored) / n if n else None,
@@ -85,19 +107,21 @@ def run(
     context: str,
     llm: LLMClient,
     semantic_path: Path | None = None,
+    delay_s: float = 0.0,
     db_path: Path | None = None,
     questions_path: Path = QUESTIONS,
+    dialect: str | None = None,
 ) -> dict:
     items = [q for q in json.loads(questions_path.read_text(encoding="utf-8")) if q["split"] == split]
-    con = connect_readonly(db_path)
-    try:
-        system = system_prompt(schema_text(con), context, semantic_path)
-    finally:
-        con.close()
+    resolved_dialect = detect_dialect(db_path, dialect)
+    schema = format_schema(inspect_schema(db_path, dialect=resolved_dialect))
+    system = system_prompt(schema, context, semantic_path, dialect=resolved_dialect)
     results = []
     for i, item in enumerate(items, 1):
-        results.append(evaluate(item, system, llm, db_path))
+        results.append(evaluate(item, system, llm, db_path, dialect=resolved_dialect))
         print(f"\r{i}/{len(items)}", end="", flush=True)
+        if delay_s > 0 and i < len(items):
+            time.sleep(delay_s)
 
     print()
     if split == "test":  # keep what paired comparisons need, nothing to tune on
@@ -108,6 +132,7 @@ def run(
     return {
         "split": split,
         "context": context,
+        "dialect": resolved_dialect,
         "model": next((r["model"] for r in results if "model" in r), None),
         "questions_sha256": hashlib.sha256(questions_path.read_bytes()).hexdigest()[:12],
         "system_sha256": hashlib.sha256(system.encode()).hexdigest()[:12],
@@ -115,15 +140,27 @@ def run(
         "results": saved,
     }
 
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", choices=["dev", "test"], default="dev")
     ap.add_argument("--context", choices=["schema", "semantic"], default="schema")
-    ap.add_argument("--semantic", type=Path, default=ROOT / "data" / "semantic_layer.yaml")
-    ap.add_argument("--db", type=Path, default=None, help="Path to DuckDB file (defaults to .env DB_PATH)")
+    ap.add_argument("--semantic", type=Path, default=None, help="Optional semantic layer YAML")
+    ap.add_argument("--delay", type=float, default=0.0, help="Seconds to wait between items")
+    ap.add_argument("--db", type=Path, default=None, help="Path to DB file (defaults to .env DB_PATH)")
+    ap.add_argument("--dialect", choices=["duckdb", "sqlite"], default=None)
     ap.add_argument("--questions", type=Path, default=QUESTIONS)
     args = ap.parse_args()
-    report = run(args.split, args.context, OpenAICompatibleClient(), args.semantic, args.db, args.questions)
+    report = run(
+        args.split,
+        args.context,
+        OpenAICompatibleClient(),
+        args.semantic,
+        delay_s=args.delay,
+        db_path=args.db,
+        questions_path=args.questions,
+        dialect=args.dialect,
+    )
     RESULTS.mkdir(exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = RESULTS / f"baseline_{args.context}_{args.split}_{stamp}.json"
@@ -132,6 +169,7 @@ def main() -> None:
     if report["summary"]["api_errors"]:
         print("INCOMPLETE: some API calls failed. Re-run before recording these numbers.")
     print(f"saved {path}")
+
 
 if __name__ == "__main__":
     main()
