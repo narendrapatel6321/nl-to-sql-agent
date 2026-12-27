@@ -1,0 +1,23 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+
+# Local databases and downloaded raw data
+*.duckdb
+*.duckdb.wal
+*.sqlite-wal
+*.sqlite-shm
+data/raw/
+data/*.sqlite
+data/*.sqlite3
+data/*.db
+
+# Eval outputs, temp dirs, build artifacts
+evals/results/
+.tmp/
+dist/
+build/
+*.egg-info/

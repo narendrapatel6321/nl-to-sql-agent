@@ -184,15 +184,27 @@ uv run python -m evals.run_ablation --variant repair --split test --delay 7.5
 uv run python -m evals.run_ablation --variant gate --split test --delay 7.5
 ```
 
-6. Optional interfaces:
+6. Dual-mode CLI (`nl2sql`), optional interfaces, and agent skill:
 
 ```bash
-# Streamlit UI
-uv run streamlit run src/app.py
+# Zero-LLM mode (no API key needed; works on DuckDB or SQLite)
+uv run nl2sql inspect-schema --db data/olist.duckdb --samples
+uv run nl2sql run-sql --db data/olist.duckdb --sql - <<< "SELECT count(*) FROM orders"
 
-# MCP stdio server (2 tools: inspect_database_schema, query_data_analyst)
-uv run mcp dev src/mcp_server.py
+# Full LangGraph mode
+uv run nl2sql ask --db data/olist.duckdb --question "How many delivered orders?" --semantic data/semantic_layer.yaml
+
+# BIRD / Spider benchmark runner (+ txt2sql_evaluation JSONL export)
+uv run python -m evals.run_benchmark --questions path/to/mini_dev_sqlite.json --db-root path/to/dev_databases --out evals/results/bird_items.jsonl --evidence
+
+# Optional Streamlit UI (--extra gui)
+uv run --extra gui streamlit run src/app.py
+
+# Optional MCP stdio server (--extra mcp; 2 tools: inspect_database_schema, query_sql_agent)
+uv run --extra mcp python src/mcp_server.py --db data/olist.duckdb --semantic data/semantic_layer.yaml
 ```
+
+See [SKILL.md](SKILL.md) for using this repository directly as an agent skill (zero-LLM default for Claude Code, Codex, and Cursor).
 
 ## Tech Stack
 
@@ -202,9 +214,10 @@ Python 3.11+, `uv`, LangGraph, DuckDB, `sqlglot`, Pydantic v2, `pydantic-setting
 
 | Path | Purpose |
 |---|---|
-| `src/config.py` | Settings and OpenAI-compatible LLM client wrapper |
-| `src/db.py` | Locked-down read-only DuckDB connection, catalog listing, and timeout handling |
-| `src/guardrail.py` | `sqlglot` AST allowlist, forbidden function/node checks, and DuckDB parser agreement |
+| `src/config.py` | Settings and OpenAI-compatible LLM client wrapper (optional `temperature` / `max_tokens`) |
+| `src/db.py` | Read-only DuckDB and SQLite engines, FK/PK + sample introspection, and timeouts |
+| `src/cli.py` | Dual-mode `nl2sql` CLI (`inspect-schema`, `run-sql`, `ask`) with unified JSON payloads |
+| `src/guardrail.py` | Dialect-aware `sqlglot` AST allowlist, forbidden function/node checks, and engine parser agreement |
 | `src/prompts.py` | System and node prompts with optional semantic YAML injection |
 | `src/state.py` | LangGraph `AgentState` schema |
 | `src/nodes.py` | Five pipeline nodes (`interpret`, `confirm`, `generate`, `guard`, `execute`) and variant configs |
@@ -217,7 +230,9 @@ Python 3.11+, `uv`, LangGraph, DuckDB, `sqlglot`, Pydantic v2, `pydantic-setting
 | `evals/questions.json` | Stratified 60-question Olist evaluation set (20 dev / 40 frozen test) |
 | `evals/scorer.py` | Frozen result-set scorer and Wilson 95% confidence interval calculation |
 | `evals/run_baseline.py` | Single-prompt baseline runner |
-| `evals/run_ablation.py` | Paced ablation runner supporting `--variant`, `--split`, `--semantic`, `--db`, `--questions`, and `--delay` |
-| `tests/` | Unit, graph, security, MCP, app, and eval tests |
-| `docs/architecture.svg` | 5-node pipeline diagram |
-| `pyproject.toml`, `uv.lock` | Project metadata and locked dependencies |
+| `evals/run_ablation.py` | Paced ablation runner supporting `--variant`, `--split`, `--semantic`, `--db`, `--dialect`, `--questions`, and `--delay` |
+| `evals/run_benchmark.py` | BIRD / Spider runner with per-`db_id` caching, resume support, and `txt2sql_evaluation` JSONL export |
+| `SKILL.md` | Agent skill guide (zero-LLM default workflow for Claude Code, Codex, Cursor) |
+| `tests/` | Unit, graph, CLI, benchmark, security, MCP, app, and eval tests |
+| `architecture.svg` | 5-node pipeline diagram |
+| `pyproject.toml`, `uv.lock` | Project metadata, optional extras (`gui`, `mcp`, `eval`), and locked dependencies |
