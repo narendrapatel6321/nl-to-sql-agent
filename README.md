@@ -11,6 +11,7 @@ A reusable, dataset-agnostic, read-only NL-to-SQL pipeline built with a 5-node L
 - [Two Layers of Safety](#two-layers-of-safety)
 - [Evaluation Results](#evaluation-results)
 - [Cross-Dataset Proof (TPC-H)](#cross-dataset-proof-tpc-h)
+- [External Benchmark: BIRD Mini-Dev V2 (SQLite)](#external-benchmark-bird-mini-dev-v2-sqlite)
 - [Swapping in a New Dataset](#swapping-in-a-new-dataset)
 - [Quickstart](#quickstart)
 - [Tech Stack](#tech-stack)
@@ -123,15 +124,60 @@ To verify nothing in `src/` depends on Olist, the notebook generates a real TPC-
 - The guardrail dynamically switched its allowed table list to the 8 TPC-H tables (`customer`, `lineitem`, `nation`, `orders`, `part`, `partsupp`, `region`, `supplier`) and blocked an Olist-only table (`order_items`).
 - Across 8 varied test prompts (single aggregation, top-5 join, regional revenue sum, date filter, `HAVING`/`GROUP BY`, segment average, window rank, and one ambiguous prompt), all 7 clear queries returned status `ok` with 0 retries, and the ambiguous prompt ("Show the best suppliers.") returned `clarification_required`.
 
+## External Benchmark: BIRD Mini-Dev V2 (SQLite)
+
+Olist proved the semantic layer and ambiguity gate on 9 clean DuckDB tables, and TPC-H proved nothing in `src/` was tied to Olist. What neither tested was **messy, unfamiliar SQLite schemas**—or whether the repair loop actually earns its keep when the model hits real-world friction.
+
+To find out, the same pipeline (with no dataset-specific semantic YAML, using `gemini-3.5-flash-lite` in `--no-gate --evidence` mode paced at 7.5s) ran against **BIRD Mini-Dev V2** (11 SQLite databases, 498 unique question IDs; 496 scored after 2 gold queries hit the 15s SQLite timeout).
+
+### Headline Results
+
+| Metric | BIRD Mini-Dev V2 (`no-gate + evidence`) |
+|---|---|
+| Strict Execution Accuracy | **58.3% (289/496)** |
+| 95% Wilson CI | **[53.9%, 62.5%]** |
+| Execution Error Rate | **0.0% (0/496)** |
+| API Errors / Gold Timeouts | `0` / `2` (`bird:518`, `bird:701` at 15.0s) |
+| Mean Retries | **0.06** (29 repaired queries) |
+| Mean Tokens | **745** |
+| Median / p95 Latency | **1.12s / 5.96s** |
+
+### By Difficulty
+
+| Difficulty | Correct / Total | Strict Exec Accuracy |
+|---|---|---|
+| `simple` | 106 / 148 | **71.6%** |
+| `moderate` | 137 / 247 | **55.5%** |
+| `challenging` | 46 / 101 | **45.5%** |
+
+Across individual databases, accuracy ranged from **42.0%** (`thrombosis_prediction`, 21/50) and **45.0%** (`toxicology`, 18/40) up to **72.9%** (`student_club`, 35/48) and **84.6%** (`superhero`, 44/52).
+
+### Where the Repair Loop Finally Paid Off
+
+On the clean Olist test split, the retry loop never fired (`mean_retries: 0.00`). On unfamiliar BIRD SQLite schemas, it fired on **29 queries**, recovered **all 29** to valid executable SQL (keeping the final execution error rate at **0.0%**), and flipped **12 of those 29 into exact gold matches**—a **+2.4 point lift** (`277/496 = 55.8%` → `289/496 = 58.3%`). The 2 gold timeouts also confirmed SQLite's `set_progress_handler()` timeout cuts off runaway queries cleanly.
+
+### What the 207 Misses Tell Us
+
+Every single miss was `wrong_result`—no guardrail false positives, syntax crashes, or timeouts. Classifying predicted vs. gold result tables explains why:
+
+| Miss Category | Count (% of Misses) | % of All 496 | What It Points To |
+|---|---:|---:|---|
+| `same_shape_wrong_values` | 95 (45.9%) | 19.2% | Filter, join, or encoded-value logic |
+| `wrong_row_count` | 46 (22.2%) | 9.3% | Join cardinality, `DISTINCT`, or scope |
+| `wrong_col_count` | 39 (18.8%) | 7.9% | Strict-EX mismatch (16 extra-col, 10 with matching row counts; 23 fewer-col) |
+| `empty_pred_vs_nonempty_gold` | 27 (13.0%) | 5.4% | Literal, casing, or date-format mismatch |
+
+**Takeaway for the broader three-repo plan:** **68.1% (141/207)** of misses are reasoning/join/value-encoding errors (`same_shape_wrong_values` + `wrong_row_count`), not SQL syntax failures—and **18.8%** are column-count mismatches under strict execution matching. Rather than overfitting prompts in this standalone single-shot tool, the highest-leverage next step belongs in the **third orchestrator repo**: letting an agent inspect sample literals and run 1–2 exploratory read-only SQL probes before drafting the final query. All 496 runs are exported as `LabelledItem` JSONL (`set="S5"`, `final_answer=None`) so they can plug straight into [`txt2sql_evaluation`](https://github.com/rmartinshort/txt2sql_evaluation) for hybrid grading alongside those orchestrator traces.
+
 ## Swapping in a New Dataset
 
-To run this agent on another DuckDB dataset, provide:
+To run this agent on another DuckDB or SQLite dataset, provide:
 
 | Input | Required | How to pass it |
 |---|---|---|
-| DuckDB database file path | Yes | `--db` in evals, or `db_path` in `build_graph()` |
-| Semantic definitions YAML | No (pass `None` for schema-only mode) | `--semantic` in evals, or `semantic_path` in `build_graph()` |
-| Evaluation questions JSON | No | `--questions` in evals |
+| DuckDB or SQLite database path | Yes | `--db` in CLI/evals, or `db_path` in `build_graph()` |
+| Semantic definitions YAML | No (pass `None` for schema-only mode) | `--semantic` in CLI/evals, or `semantic_path` in `build_graph()` |
+| Evaluation questions JSON | No | `--questions` in evals (`evals.run_benchmark` accepts BIRD/Spider JSON) |
 
 ## Quickstart
 
