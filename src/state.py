@@ -27,6 +27,7 @@ class ClarificationRequired(BaseModel):
 
 class AgentState(TypedDict, total=False):
     question: str
+    evidence: str | None
     caller_type: CallerType
     resolved_query: str
     interpretation: dict | None
@@ -34,6 +35,7 @@ class AgentState(TypedDict, total=False):
     gate_source: str | None       # "rule", "llm", "rule+llm"
     sql: str | None
     error: str | None
+    error_type: str | None
     repairable: bool
     retries: int
     attempts: list[dict]
