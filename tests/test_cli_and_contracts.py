@@ -220,7 +220,7 @@ def test_mcp_parse_args_and_sqlite_server(sqlite_db: Path, tmp_path: Path):
             return tools, json.loads(schema_res.content[0].text), json.loads(bad_res.content[0].text)
 
     tools, schema_data, bad_data = asyncio.run(go())
-    assert tools == {"inspect_database_schema", "query_sql_agent"}
+    assert tools == {"inspect_database_schema", "query_sql_agent", "run_sql", "export_sql_to_parquet"}
     assert schema_data["dialect"] == "sqlite"
     assert UNIFIED_KEYS <= set(bad_data)
     assert bad_data["status"] == "error" and bad_data["error_type"] == "ValueError"

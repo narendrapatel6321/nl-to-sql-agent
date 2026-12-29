@@ -1,6 +1,6 @@
 # NL-to-SQL Agent
 
-A reusable, dataset-agnostic, read-only NL-to-SQL pipeline built with a 5-node LangGraph workflow. It checks ambiguity before writing SQL, enforces two independent read-only safety layers, and retries on SQL errors or literal mismatches. The Olist e-commerce dataset is used only to validate and benchmark the setup; nothing in `src/` is hardcoded to it. This repository is v1 (pure NL-to-SQL) of a broader three-repo plan: this repo handles read-only SQL, a separate repo handles sandboxed Python and Pandas analysis, and a third orchestrator repo wires both in as tools.
+A reusable, dataset-agnostic, read-only NL-to-SQL pipeline built with a 5-node LangGraph workflow. It checks ambiguity before writing SQL, enforces two independent read-only safety layers, and retries on SQL errors or literal mismatches. The Olist e-commerce dataset is used only to validate and benchmark the setup; nothing in `src/` is hardcoded to it. This repository is v1 (pure NL-to-SQL) of a three-repo suite: this repo handles read-only SQL, [`nl-to-python-agent`](https://github.com/narendrapatel6321/nl-to-python-agent) handles sandboxed Python and Pandas analysis, and [`data-analyst-agent`](https://github.com/narendrapatel6321/data-analyst-agent) orchestrates both over zero-LLM stdio MCP servers.
 
 ![Architecture](architecture.svg)
 
@@ -52,7 +52,7 @@ Implemented in `src/graph.py`, `src/nodes.py`, and `src/state.py`.
 
 - Opens DuckDB with `read_only=True`.
 - Disables external file access (`enable_external_access=false`) and extensions (`autoload_known_extensions=false`, `autoinstall_known_extensions=false`, `allow_community_extensions=false`).
-- Applies memory, thread, and isolated temporary directory limits, plus a best-effort timer interrupt.
+- Applies memory, thread, and isolated per-process `0700` temporary directory limits, plus a best-effort timer interrupt.
 - Applies `lock_configuration=true` last.
 - Enforces the 500-row cap in Python via `fetchmany(500)` rather than mutating SQL strings.
 
@@ -246,8 +246,9 @@ uv run python -m evals.run_benchmark --questions path/to/mini_dev_sqlite.json --
 # Optional Streamlit UI (--extra gui)
 uv run --extra gui streamlit run src/app.py
 
-# Optional MCP stdio server (--extra mcp; 2 tools: inspect_database_schema, query_sql_agent)
-uv run --extra mcp python src/mcp_server.py --db data/olist.duckdb --semantic data/semantic_layer.yaml
+# Optional MCP stdio server (--extra mcp; --no-llm hides query_sql_agent & skips .env)
+uv run --extra mcp python -m src.mcp_server --db data/olist.duckdb --semantic data/semantic_layer.yaml
+uv run --extra mcp python -m src.mcp_server --no-llm --db data/olist.duckdb --export-root /path/to/staging
 ```
 
 See [SKILL.md](SKILL.md) for using this repository directly as an agent skill (zero-LLM default for Claude Code, Codex, and Cursor).
@@ -270,7 +271,7 @@ Python 3.11+, `uv`, LangGraph, DuckDB, `sqlglot`, Pydantic v2, `pydantic-setting
 | `src/graph.py` | Compiled LangGraph `StateGraph` with `ask()` and `resume()` helpers |
 | `src/demo.py` | Zero-LLM attack runner, fault-injection LLM wrapper, and demo fixtures |
 | `src/app.py` | Streamlit UI |
-| `src/mcp_server.py` | Thin stdio MCP wrapper exposing `caller_type="llm"` tools |
+| `src/mcp_server.py` | Stdio MCP server (`inspect_database_schema(samples=...)`, `run_sql`, `export_sql_to_parquet`, optional `query_sql_agent`; `--no-llm` and `--export-root` flags) |
 | `data/load_olist.py` | Downloads pinned Olist CSVs, verifies row counts and data traps, and builds `data/olist.duckdb` |
 | `data/semantic_layer.yaml` | Business metric definitions, as-of date rules, and data notes for Olist |
 | `evals/questions.json` | Stratified 60-question Olist evaluation set (20 dev / 40 frozen test) |

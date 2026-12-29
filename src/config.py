@@ -1,6 +1,7 @@
 """Settings from .env and a provider-agnostic LLM client."""
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -36,6 +37,8 @@ class Settings(BaseSettings):
     db_max_temp_size: str = "1GB"
     query_timeout_s: float = 15
     max_rows: int = 500
+    mcp_disable_llm: bool = False
+    export_root: Path | None = None
 
     @field_validator("llm_temperature", "llm_max_tokens", mode="before")
     @classmethod
@@ -44,7 +47,7 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("semantic_path", "dialect", mode="before")
+    @field_validator("semantic_path", "dialect", "export_root", mode="before")
     @classmethod
     def _blank_path_or_str_to_none(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
@@ -66,9 +69,24 @@ class Settings(BaseSettings):
         return ROOT / self.semantic_path
 
 
+def env_disables_llm() -> bool:
+    return os.environ.get("MCP_DISABLE_LLM", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def load_settings(load_env_file: bool = True) -> Settings:
+    """Load Settings, optionally bypassing `.env` files and blanking LLM credentials."""
+    if not load_env_file or env_disables_llm():
+        s = Settings(_env_file=None)
+        return s.model_copy(update={"llm_api_key": SecretStr(""), "mcp_disable_llm": True})
+    s = Settings()
+    if s.mcp_disable_llm:
+        return s.model_copy(update={"llm_api_key": SecretStr("")})
+    return s
+
+
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    return load_settings()
 
 
 @dataclass(frozen=True)
